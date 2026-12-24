@@ -24,18 +24,16 @@
  * SUCH DAMAGE.
  */
 
-#ifdef HAVE_CONFIG_H
 #include <config.h>
-#endif
 
 #include <poll.h>
-#include <ctype.h>
 #include <errno.h>
 #include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 
 #define NETMAP_WITH_LIBS
 #include <net/netmap_user.h>
@@ -43,12 +41,20 @@
 #include "pcap-int.h"
 #include "pcap-netmap.h"
 
-#ifndef __FreeBSD__
+#if ! defined(__FreeBSD__) && ! defined(__QNX__)
   /*
    * On FreeBSD we use IFF_PPROMISC which is in ifr_flagshigh.
+   * The reason for this is the same as in ifconfig(8) and is documented in
+   * ifnet(9): IFF_PROMISC is a part of the IFF_CANTCHANGE bitmask and is
+   * reserved for kernel purposes.  ioctl(2) silently disregards requests to
+   * change IFF_PROMISC, so trying to use the latter would not even cause an
+   * obvious run-time error.  Exactly the same applies to QNX 8.0, which uses
+   * FreeBSD network stack.  Idem MidnightBSD, which also defines __FreeBSD__
+   * and thus does not need a separate condition.
+   *
    * Remap to IFF_PROMISC on other platforms.
    *
-   * XXX - DragonFly BSD?
+   * DragonFly BSD does not implement netmap.
    */
   #define IFF_PPROMISC	IFF_PROMISC
 #endif /* __FreeBSD__ */
@@ -67,7 +73,7 @@ pcap_netmap_stats(pcap_t *p, struct pcap_stat *ps)
 {
 	struct pcap_netmap *pn = p->priv;
 
-	ps->ps_recv = pn->rx_pkts;
+	ps->ps_recv = (u_int)pn->rx_pkts;
 	ps->ps_drop = 0;
 	ps->ps_ifdrop = 0;
 	return 0;
@@ -79,11 +85,19 @@ pcap_netmap_filter(u_char *arg, struct pcap_pkthdr *h, const u_char *buf)
 {
 	pcap_t *p = (pcap_t *)arg;
 	struct pcap_netmap *pn = p->priv;
-	const struct bpf_insn *pc = p->fcode.bf_insns;
+	u_int snaplen = (u_int)p->snapshot; /* guaranteed not to be negative */
 
 	++pn->rx_pkts;
-	if (pc == NULL || bpf_filter(pc, buf, h->len, h->caplen))
+	if (p->fcode.bf_insns == NULL ||
+	    (snaplen = pcapint_filter(p->fcode.bf_insns, p->fcode.bf_len,
+	                              buf, h->len, h->caplen)) != 0) {
+		/*
+		 * Trim the packet to the snapshot length.
+		 */
+		if (h->caplen > snaplen)
+			h->caplen = snaplen;
 		pn->cb(pn->cb_arg, h, buf);
+	}
 }
 
 
@@ -117,7 +131,7 @@ pcap_netmap_dispatch(pcap_t *p, int cnt, pcap_handler cb, u_char *user)
 
 /* XXX need to check the NIOCTXSYNC/poll */
 static int
-pcap_netmap_inject(pcap_t *p, const void *buf, size_t size)
+pcap_netmap_inject(pcap_t *p, const void *buf, int size)
 {
 	struct pcap_netmap *pn = p->priv;
 	struct nm_desc *d = pn->d;
@@ -134,17 +148,26 @@ pcap_netmap_ioctl(pcap_t *p, u_long what, uint32_t *if_flags)
 	struct ifreq ifr;
 	int error, fd = d->fd;
 
-#ifdef linux
+#ifdef __linux__
 	fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) {
 		fprintf(stderr, "Error: cannot get device control socket.\n");
 		return -1;
 	}
-#endif /* linux */
-	bzero(&ifr, sizeof(ifr));
-	strncpy(ifr.ifr_name, d->req.nr_name, sizeof(ifr.ifr_name));
+#endif /* __linux__ */
+	memset(&ifr, 0, sizeof(ifr));
+	/*
+	 * ifreq.ifr_name and nmreq.nr_name have the same size and both
+	 * contain a NUL-terminated string.
+	 */
+	(void)pcapint_strlcpy(ifr.ifr_name, d->req.nr_name, sizeof(ifr.ifr_name));
+	const char *reqstr = "bogus";
 	switch (what) {
+	case SIOCGIFFLAGS:
+		reqstr = "SIOCGIFFLAGS";
+		break;
 	case SIOCSIFFLAGS:
+		reqstr = "SIOCSIFFLAGS";
 		/*
 		 * The flags we pass in are 32-bit and unsigned.
 		 *
@@ -157,7 +180,7 @@ pcap_netmap_ioctl(pcap_t *p, u_long what, uint32_t *if_flags)
 		 * So we mask out the upper 16 bits.
 		 */
 		ifr.ifr_flags = *if_flags & 0xffff;
-#ifdef __FreeBSD__
+#if defined(__FreeBSD__) || defined(__QNX__)
 		/*
 		 * In FreeBSD, we need to set the high-order flags,
 		 * as we're using IFF_PPROMISC, which is in those bits.
@@ -169,7 +192,11 @@ pcap_netmap_ioctl(pcap_t *p, u_long what, uint32_t *if_flags)
 		break;
 	}
 	error = ioctl(fd, what, &ifr);
-	if (!error) {
+	if (error) {
+		pcapint_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
+		    errno, "ioctl() request 0x%lx (%s)", what, reqstr);
+		return PCAP_ERROR;
+	} else {
 		switch (what) {
 		case SIOCGIFFLAGS:
 			/*
@@ -183,7 +210,7 @@ pcap_netmap_ioctl(pcap_t *p, u_long what, uint32_t *if_flags)
 			 * sign-extended value.
 			 */
 			*if_flags = ifr.ifr_flags & 0xffff;
-#ifdef __FreeBSD__
+#if defined(__FreeBSD__) || defined(__QNX__)
 			/*
 			 * In FreeBSD, we need to return the
 			 * high-order flags, as we're using
@@ -195,10 +222,10 @@ pcap_netmap_ioctl(pcap_t *p, u_long what, uint32_t *if_flags)
 #endif /* __FreeBSD__ */
 		}
 	}
-#ifdef linux
+#ifdef __linux__
 	close(fd);
-#endif /* linux */
-	return error ? -1 : 0;
+#endif /* __linux__ */
+	return 0;
 }
 
 
@@ -210,14 +237,14 @@ pcap_netmap_close(pcap_t *p)
 	uint32_t if_flags = 0;
 
 	if (pn->must_clear_promisc) {
-		pcap_netmap_ioctl(p, SIOCGIFFLAGS, &if_flags); /* fetch flags */
-		if (if_flags & IFF_PPROMISC) {
+		if (! pcap_netmap_ioctl(p, SIOCGIFFLAGS, &if_flags) &&
+		    if_flags & IFF_PPROMISC) {
 			if_flags &= ~IFF_PPROMISC;
 			pcap_netmap_ioctl(p, SIOCSIFFLAGS, &if_flags);
 		}
 	}
 	nm_close(d);
-	pcap_cleanup_live_common(p);
+	pcapint_cleanup_live_common(p);
 }
 
 
@@ -230,15 +257,15 @@ pcap_netmap_activate(pcap_t *p)
 
 	d = nm_open(p->opt.device, NULL, 0, NULL);
 	if (d == NULL) {
-		pcap_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
+		pcapint_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
 		    errno, "netmap open: cannot access %s",
 		    p->opt.device);
-		pcap_cleanup_live_common(p);
+		pcapint_cleanup_live_common(p);
 		return (PCAP_ERROR);
 	}
 #if 0
 	fprintf(stderr, "%s device %s priv %p fd %d ports %d..%d\n",
-	    __FUNCTION__, p->opt.device, d, d->fd,
+	    __func__, p->opt.device, d, d->fd,
 	    d->first_rx_ring, d->last_rx_ring);
 #endif
 	pn->d = d;
@@ -256,22 +283,24 @@ pcap_netmap_activate(pcap_t *p)
 		p->snapshot = MAXIMUM_SNAPLEN;
 
 	if (p->opt.promisc && !(d->req.nr_ringid & NETMAP_SW_RING)) {
-		pcap_netmap_ioctl(p, SIOCGIFFLAGS, &if_flags); /* fetch flags */
+		if (pcap_netmap_ioctl(p, SIOCGIFFLAGS, &if_flags))
+			return PCAP_ERROR; // errbuf already filled
 		if (!(if_flags & IFF_PPROMISC)) {
 			pn->must_clear_promisc = 1;
 			if_flags |= IFF_PPROMISC;
-			pcap_netmap_ioctl(p, SIOCSIFFLAGS, &if_flags);
+			if (pcap_netmap_ioctl(p, SIOCSIFFLAGS, &if_flags))
+				return PCAP_ERROR; // errbuf already filled
 		}
 	}
 	p->linktype = DLT_EN10MB;
 	p->selectable_fd = p->fd;
 	p->read_op = pcap_netmap_dispatch;
 	p->inject_op = pcap_netmap_inject;
-	p->setfilter_op = install_bpf_program;
+	p->setfilter_op = pcapint_install_bpf_program;
 	p->setdirection_op = NULL;
 	p->set_datalink_op = NULL;
-	p->getnonblock_op = pcap_getnonblock_fd;
-	p->setnonblock_op = pcap_setnonblock_fd;
+	p->getnonblock_op = pcapint_getnonblock_fd;
+	p->setnonblock_op = pcapint_setnonblock_fd;
 	p->stats_op = pcap_netmap_stats;
 	p->cleanup_op = pcap_netmap_close;
 
@@ -287,7 +316,7 @@ pcap_netmap_create(const char *device, char *ebuf, int *is_ours)
 	*is_ours = (!strncmp(device, "netmap:", 7) || !strncmp(device, "vale", 4));
 	if (! *is_ours)
 		return NULL;
-	p = pcap_create_common(ebuf, sizeof (struct pcap_netmap));
+	p = PCAP_CREATE_COMMON(ebuf, struct pcap_netmap);
 	if (p == NULL)
 		return (NULL);
 	p->activate_op = pcap_netmap_activate;

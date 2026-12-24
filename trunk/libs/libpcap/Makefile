@@ -1,14 +1,21 @@
+LIBPCAP_VERSION=1.11.1
 SRC_NAME=libpcap-1.X.X
 
 all: config_test
 	$(MAKE) -j$(HOST_NCPU) -C $(SRC_NAME)
 
+# Store the configured source version in the stamp.  The old stamp was empty,
+# so it must not suppress configure after the source tree is upgraded.
 config_test:
-	( if [ -f ./config_done ]; then \
-		echo "the same configuration"; \
+	@if [ ! -f ./config_done ] || [ "$$(cat ./config_done 2>/dev/null)" != "$(LIBPCAP_VERSION)" ]; then \
+		rm -f ./config_done; \
+		if [ -f $(SRC_NAME)/Makefile ]; then \
+			$(MAKE) -C $(SRC_NAME) distclean || exit $$?; \
+		fi; \
+		$(MAKE) configure && printf '%s\n' "$(LIBPCAP_VERSION)" > ./config_done; \
 	else \
-		make configure && touch config_done; \
-	fi )
+		echo "the same configuration ($(LIBPCAP_VERSION))"; \
+	fi
 
 configure:
 	( cd $(SRC_NAME) ; \
@@ -16,7 +23,6 @@ configure:
 	./configure \
 		--prefix= \
 		--disable-shared \
-		$(if $(CONFIG_IPV6),--enable-ipv6,--disable-ipv6) \
 		--disable-yydebug \
 		--disable-usb \
 		--disable-dbus \
@@ -43,4 +49,3 @@ install:
 	rm -f $(DESTDIR)/lib/libpcap.so* ;
 
 romfs:
-

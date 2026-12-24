@@ -27,10 +27,11 @@ static const char copyright[] _U_ =
 The Regents of the University of California.  All rights reserved.\n";
 #endif
 
+#include <config.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdarg.h>
 #include <limits.h>
 #ifdef _WIN32
   #include "getopt.h"
@@ -38,53 +39,100 @@ The Regents of the University of California.  All rights reserved.\n";
   #include <unistd.h>
 #endif
 #include <errno.h>
+#ifndef _WIN32
+  #include <signal.h>
+#endif
 #include <sys/types.h>
 
 #include <pcap.h>
 
 #include "pcap/funcattrs.h"
 
-#ifdef _WIN32
-  #include "portability.h"
-#endif
+#include "portability.h"
+#include "test-util.h"
 
-static char *program_name;
+static const char *program_name;
 
 /* Forwards */
 static void countme(u_char *, const struct pcap_pkthdr *, const u_char *);
 static void PCAP_NORETURN usage(void);
-static void PCAP_NORETURN error(const char *, ...) PCAP_PRINTFLIKE(1, 2);
-static void warning(const char *, ...) PCAP_PRINTFLIKE(1, 2);
-static char *copy_argv(char **);
 
 static pcap_t *pd;
+#ifndef _WIN32
+static int breaksigint = 0;
+#endif
+
+#ifndef _WIN32
+static void
+sigint_handler(int signum _U_)
+{
+	if (breaksigint)
+		pcap_breakloop(pd);
+}
+#endif
+
+#ifdef _WIN32
+/*
+ * We don't have UN*X-style signals, so we don't have anything to test.
+ */
+#define B_OPTION	""
+#define R_OPTION	""
+#define S_OPTION	""
+#else
+/*
+ * We do have UN*X-style signals (we assume that "not Windows" means "UN*X").
+ */
+#define B_OPTION	"b"
+
+#ifdef SA_RESTART
+#define R_OPTION	"r"
+#else
+// QNX 8.0 neither defines nor supports SA_RESTART.
+#define R_OPTION	""
+#endif // SA_RESTART
+
+#define S_OPTION	"s"
+#endif
+
+#define COMMAND_OPTIONS	B_OPTION "i:mn" R_OPTION S_OPTION "t:"
+#define USAGE_OPTIONS	"-" B_OPTION "mn" R_OPTION S_OPTION
 
 int
 main(int argc, char **argv)
 {
-	register int op;
-	register char *cp, *cmdbuf, *device;
+	int op;
+	char *cmdbuf, *device;
 	long longarg;
 	char *p;
 	int timeout = 1000;
 	int immediate = 0;
 	int nonblock = 0;
+#ifndef _WIN32
+#ifdef SA_RESTART
+	int sigrestart = 0;
+#endif // SA_RESTART
+	int catchsigint = 0;
+#endif
 	pcap_if_t *devlist;
 	bpf_u_int32 localnet, netmask;
 	struct bpf_program fcode;
 	char ebuf[PCAP_ERRBUF_SIZE];
 	int status;
 	int packet_count;
+	int exit_status = EX_OK;
 
 	device = NULL;
-	if ((cp = strrchr(argv[0], '/')) != NULL)
-		program_name = cp + 1;
-	else
-		program_name = argv[0];
+	program_name = set_program_name(argv[0]);
 
 	opterr = 0;
-	while ((op = getopt(argc, argv, "i:mnt:")) != -1) {
+	while ((op = getopt(argc, argv, COMMAND_OPTIONS)) != -1) {
 		switch (op) {
+
+#ifndef _WIN32
+		case 'b':
+			breaksigint = 1;
+			break;
+#endif
 
 		case 'i':
 			device = optarg;
@@ -98,19 +146,34 @@ main(int argc, char **argv)
 			nonblock = 1;
 			break;
 
+#ifndef _WIN32
+#ifdef SA_RESTART
+		case 'r':
+			sigrestart = 1;
+			break;
+#endif // SA_RESTART
+
+		case 's':
+			catchsigint = 1;
+			break;
+#endif
+
 		case 't':
 			longarg = strtol(optarg, &p, 10);
 			if (p == optarg || *p != '\0') {
-				error("Timeout value \"%s\" is not a number",
+				error(EX_USAGE,
+				    "Timeout value \"%s\" is not a number",
 				    optarg);
 				/* NOTREACHED */
 			}
 			if (longarg < 0) {
-				error("Timeout value %ld is negative", longarg);
+				error(EX_USAGE,
+				    "Timeout value %ld is negative", longarg);
 				/* NOTREACHED */
 			}
 			if (longarg > INT_MAX) {
-				error("Timeout value %ld is too large (> %d)",
+				error(EX_USAGE,
+				    "Timeout value %ld is too large (> %d)",
 				    longarg, INT_MAX);
 				/* NOTREACHED */
 			}
@@ -125,36 +188,63 @@ main(int argc, char **argv)
 
 	if (device == NULL) {
 		if (pcap_findalldevs(&devlist, ebuf) == -1)
-			error("%s", ebuf);
+			error(EX_OSERR, "%s", ebuf);
 		if (devlist == NULL)
-			error("no interfaces available for capture");
+			error(EX_UNAVAILABLE,
+			    "no interfaces available for capture");
 		device = strdup(devlist->name);
 		pcap_freealldevs(devlist);
 	}
 	*ebuf = '\0';
+
+#ifndef _WIN32
+	/*
+	 * If we were told to catch SIGINT, do so.
+	 */
+	if (catchsigint) {
+		struct sigaction action;
+
+		action.sa_handler = sigint_handler;
+		sigemptyset(&action.sa_mask);
+
+		/*
+		 * Should SIGINT interrupt, or restart, system calls?
+		 */
+#ifdef SA_RESTART
+		action.sa_flags = sigrestart ? SA_RESTART : 0;
+#else
+		action.sa_flags = 0;
+#endif // SA_RESTART
+
+		if (sigaction(SIGINT, &action, NULL) == -1)
+			error(EX_OSERR, "Can't catch SIGINT: %s\n",
+			    strerror(errno));
+	}
+#endif
+
 	pd = pcap_create(device, ebuf);
 	if (pd == NULL)
-		error("%s", ebuf);
+		error(EX_OSERR, "%s", ebuf);
 	status = pcap_set_snaplen(pd, 65535);
 	if (status != 0)
-		error("%s: pcap_set_snaplen failed: %s",
+		error(EX_OSERR, "%s: pcap_set_snaplen failed: %s",
 			    device, pcap_statustostr(status));
 	if (immediate) {
 		status = pcap_set_immediate_mode(pd, 1);
 		if (status != 0)
-			error("%s: pcap_set_immediate_mode failed: %s",
+			error(EX_OSERR, "%s: pcap_set_immediate_mode failed: %s",
 			    device, pcap_statustostr(status));
 	}
 	status = pcap_set_timeout(pd, timeout);
 	if (status != 0)
-		error("%s: pcap_set_timeout failed: %s",
+		error(EX_OSERR, "%s: pcap_set_timeout failed: %s",
 		    device, pcap_statustostr(status));
 	status = pcap_activate(pd);
 	if (status < 0) {
 		/*
 		 * pcap_activate() failed.
 		 */
-		error("%s: %s\n(%s)", device,
+		error(EX_OSERR, "%s: %s\n(%s)", device,
 		    pcap_statustostr(status), pcap_geterr(pd));
 	} else if (status > 0) {
 		/*
@@ -172,12 +262,12 @@ main(int argc, char **argv)
 	cmdbuf = copy_argv(&argv[optind]);
 
 	if (pcap_compile(pd, &fcode, cmdbuf, 1, netmask) < 0)
-		error("%s", pcap_geterr(pd));
+		error(EX_DATAERR, "%s", pcap_geterr(pd));
 
 	if (pcap_setfilter(pd, &fcode) < 0)
-		error("%s", pcap_geterr(pd));
+		error(EX_OSERR, "%s", pcap_geterr(pd));
 	if (pcap_setnonblock(pd, nonblock, ebuf) == -1)
-		error("pcap_setnonblock failed: %s", ebuf);
+		error(EX_OSERR, "pcap_setnonblock failed: %s", ebuf);
 	printf("Listening on %s\n", device);
 	for (;;) {
 		packet_count = 0;
@@ -188,6 +278,13 @@ main(int argc, char **argv)
 		if (status != 0) {
 			printf("%d packets seen, %d packets counted after pcap_dispatch returns\n",
 			    status, packet_count);
+			struct pcap_stat ps;
+			if (pcap_stats(pd, &ps) < 0) {
+				warning("pcap_stats: %s", pcap_geterr(pd));
+			} else {
+				printf("%d ps_recv, %d ps_drop, %d ps_ifdrop\n",
+				    ps.ps_recv, ps.ps_drop, ps.ps_ifdrop);
+			}
 		}
 	}
 	if (status == -2) {
@@ -197,19 +294,20 @@ main(int argc, char **argv)
 		 * Print an extra newline, just in case.
 		 */
 		putchar('\n');
+		printf("Broken out of loop from SIGINT handler\n");
 	}
 	(void)fflush(stdout);
 	if (status == -1) {
 		/*
 		 * Error.  Report it.
 		 */
-		(void)fprintf(stderr, "%s: pcap_loop: %s\n",
-		    program_name, pcap_geterr(pd));
+		warning("pcap_dispatch: %s", pcap_geterr(pd));
+		exit_status = EX_OSERR;
 	}
 	pcap_close(pd);
 	pcap_freecode(&fcode);
 	free(cmdbuf);
-	exit(status == -1 ? 1 : 0);
+	exit(exit_status);
 }
 
 static void
@@ -223,77 +321,7 @@ countme(u_char *user, const struct pcap_pkthdr *h _U_, const u_char *sp _U_)
 static void
 usage(void)
 {
-	(void)fprintf(stderr, "Usage: %s [ -mn ] [ -i interface ] [ -t timeout] [expression]\n",
+	(void)fprintf(stderr, "Usage: %s [ " USAGE_OPTIONS " ] [ -i interface ] [ -t timeout] [expression]\n",
 	    program_name);
-	exit(1);
-}
-
-/* VARARGS */
-static void
-error(const char *fmt, ...)
-{
-	va_list ap;
-
-	(void)fprintf(stderr, "%s: ", program_name);
-	va_start(ap, fmt);
-	(void)vfprintf(stderr, fmt, ap);
-	va_end(ap);
-	if (*fmt) {
-		fmt += strlen(fmt);
-		if (fmt[-1] != '\n')
-			(void)fputc('\n', stderr);
-	}
-	exit(1);
-	/* NOTREACHED */
-}
-
-/* VARARGS */
-static void
-warning(const char *fmt, ...)
-{
-	va_list ap;
-
-	(void)fprintf(stderr, "%s: WARNING: ", program_name);
-	va_start(ap, fmt);
-	(void)vfprintf(stderr, fmt, ap);
-	va_end(ap);
-	if (*fmt) {
-		fmt += strlen(fmt);
-		if (fmt[-1] != '\n')
-			(void)fputc('\n', stderr);
-	}
-}
-
-/*
- * Copy arg vector into a new buffer, concatenating arguments with spaces.
- */
-static char *
-copy_argv(register char **argv)
-{
-	register char **p;
-	register u_int len = 0;
-	char *buf;
-	char *src, *dst;
-
-	p = argv;
-	if (*p == 0)
-		return 0;
-
-	while (*p)
-		len += strlen(*p++) + 1;
-
-	buf = (char *)malloc(len);
-	if (buf == NULL)
-		error("copy_argv: malloc");
-
-	p = argv;
-	dst = buf;
-	while ((src = *p++) != NULL) {
-		while ((*dst++ = *src++) != '\0')
-			;
-		dst[-1] = ' ';
-	}
-	dst[-1] = '\0';
-
-	return buf;
+	exit(EX_USAGE);
 }

@@ -1,6 +1,4 @@
-#ifdef HAVE_CONFIG_H
 #include <config.h>
-#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -15,18 +13,38 @@
   #include <arpa/inet.h>
   #include <netdb.h>
   #include <unistd.h>
+
+  // Different OSes define ETHER_ADDR_LEN in different headers, if at all, so
+  // it would take an amount of conditionals similar to that in nametoaddr.c
+  // just to get the well-known constant from an OS (or not).  Keep it simple.
+  #ifndef ETHER_ADDR_LEN
+    #define ETHER_ADDR_LEN 6
+  #endif // ETHER_ADDR_LEN
+
+  // Linux defines and uses AF_PACKET.
+  // AIX, FreeBSD, Haiku, macOS, NetBSD and OpenBSD define and use AF_LINK.
+  // illumos defines both AF_PACKET and AF_LINK, and uses AF_LINK.
+  // Solaris 11 defines both AF_PACKET and AF_LINK, but uses neither.
+  // GNU/Hurd defines neither AF_PACKET nor AF_LINK.
+  #include <net/if.h>
+  #ifdef __linux__
+    #include <netpacket/packet.h> // struct sockaddr_ll
+    #include <net/if_arp.h> // ARPHRD_ETHER
+  #endif // __linux__
+  #ifdef AF_LINK
+    #include <net/if_dl.h> // struct sockaddr_dl and LLADDR()
+    #include <net/if_types.h> // IFT_ETHER
+  #endif // AF_LINK
 #endif
 
 #include <pcap.h>
 
-#include "pcap/funcattrs.h"
-
 static int ifprint(pcap_if_t *d);
-static char *iptos(bpf_u_int32 in);
+
+#include "portability.h"
+#include "test-util.h"
 
 #ifdef _WIN32
-#include "portability.h"
-
 /*
  * Generate a string for a Win32-specific error (i.e. an error generated when
  * calling a Win32 API).
@@ -69,21 +87,19 @@ getpass(const char *prompt)
    * Turn off echoing.
    */
   if (!GetConsoleMode(console_handle, &console_mode)) {
-    fprintf(stderr, "Can't get console mode: %s\n",
+    error(EX_OSERR, "Can't get console mode: %s",
             win32_strerror(GetLastError()));
-    exit(1);
   }
   save_console_mode = console_mode;
   console_mode &= ~ENABLE_ECHO_INPUT;
   if (!SetConsoleMode(console_handle, console_mode)) {
-    fprintf(stderr, "Can't set console mode: %s\n",
+    error(EX_OSERR, "Can't set console mode: %s",
             win32_strerror(GetLastError()));
-    exit(1);
   }
   if (fgets(password, sizeof password, stdin) == NULL) {
     fprintf(stderr, "\n");
     SetConsoleMode(console_handle, save_console_mode);
-    exit(1);
+    exit(EX_IOERR);
   }
   fprintf(stderr, "\n");
   SetConsoleMode(console_handle, save_console_mode);
@@ -99,16 +115,14 @@ int main(int argc, char **argv)
   pcap_if_t *alldevs;
   pcap_if_t *d;
   bpf_u_int32 net, mask;
-  int exit_status = 0;
+  int exit_status = EX_OK;
   char errbuf[PCAP_ERRBUF_SIZE+1];
-#ifdef ENABLE_REMOTE
   struct pcap_rmtauth auth;
   char username[128+1];
   char *p;
   char *password;
-#endif
 
-#ifdef ENABLE_REMOTE
+  set_program_name(argv[0]);
   if (argc >= 2)
   {
     if (pcap_findalldevs_ex(argv[1], NULL, &alldevs, errbuf) == -1)
@@ -118,7 +132,7 @@ int main(int argc, char **argv)
        */
       fprintf(stderr, "User name: ");
       if (fgets(username, sizeof username, stdin) == NULL)
-        exit(1);
+        exit(EX_IOERR);
       p = strchr(username, '\n');
       if (p != NULL)
         *p = '\0';
@@ -127,37 +141,49 @@ int main(int argc, char **argv)
       auth.username = username;
       auth.password = password;
       if (pcap_findalldevs_ex(argv[1], &auth, &alldevs, errbuf) == -1)
-      {
-        fprintf(stderr,"Error in pcap_findalldevs: %s\n",errbuf);
-        exit(1);
-      }
+        error(EX_OSERR, "Error in pcap_findalldevs_ex: %s", errbuf);
     }
   }
   else
-#endif
   {
     if (pcap_findalldevs(&alldevs, errbuf) == -1)
-    {
-      fprintf(stderr,"Error in pcap_findalldevs: %s\n",errbuf);
-      exit(1);
-    }
+      error(EX_OSERR, "Error in pcap_findalldevs: %s", errbuf);
   }
   for(d=alldevs;d;d=d->next)
   {
     if (!ifprint(d))
-      exit_status = 2;
+      exit_status = EX_OSERR;
   }
 
   if (alldevs != NULL)
   {
     if (pcap_lookupnet(alldevs->name, &net, &mask, errbuf) < 0)
     {
-      fprintf(stderr,"Error in pcap_lookupnet: %s\n",errbuf);
-      exit_status = 2;
+      /*
+       * XXX - this doesn't distinguish between "a real error
+       * occurred" and "this interface doesn't *have* an IPv4
+       * address".  The latter shouldn't be treated as an error.
+       *
+       * We look for the interface name, followed by a colon and
+       * a space, and, if we find it,w e see if what follows it
+       * is "no IPv4 address assigned".
+       */
+      size_t devnamelen = strlen(alldevs->name);
+      if (strncmp(errbuf, alldevs->name, devnamelen) == 0 &&
+          strncmp(errbuf + devnamelen, ": ", 2) == 0 &&
+          strcmp(errbuf + devnamelen + 2, "no IPv4 address assigned") == 0)
+        printf("Preferred device is not on an IPv4 network\n");
+      else {
+        warning("Error in pcap_lookupnet: %s", errbuf);
+        exit_status = EX_OSERR;
+      }
     }
     else
     {
-      printf("Preferred device is on network: %s/%s\n",iptos(net), iptos(mask));
+      char netbuf[INET_ADDRSTRLEN], maskbuf[INET_ADDRSTRLEN];
+      printf("Preferred device is on network: %s/%s\n",
+        inet_ntop(AF_INET, &net, netbuf, INET_ADDRSTRLEN),
+        inet_ntop(AF_INET, &mask, maskbuf, INET_ADDRSTRLEN));
     }
   }
 
@@ -165,11 +191,22 @@ int main(int argc, char **argv)
   exit(exit_status);
 }
 
+#if ! defined(_WIN32) && (defined(__linux__) || defined(AF_LINK))
+static char *
+ether_ntop(const u_char addr[], char *buffer, size_t size, u_char mask)
+{
+  if (mask)
+    snprintf(buffer, size, "%02x:%02x:%02x:xx:xx:xx",
+             addr[0], addr[1], addr[2]);
+  else
+    snprintf(buffer, size, "%02x:%02x:%02x:%02x:%02x:%02x",
+             addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+  return buffer;
+}
+#endif // ! defined(_WIN32) && (defined(__linux__) || defined(AF_LINK))
+
 static int ifprint(pcap_if_t *d)
 {
-  pcap_addr_t *a;
-  char ipv4_buf[INET_ADDRSTRLEN];
-  char ipv6_buf[INET6_ADDRSTRLEN];
   const char *sep;
   int status = 1; /* success */
 
@@ -188,6 +225,14 @@ static int ifprint(pcap_if_t *d)
   }
   if (d->flags & PCAP_IF_LOOPBACK) {
     printf("%sLOOPBACK", sep);
+    sep = ", ";
+  }
+  if (d->flags & PCAP_IF_NO_CAPTURE) {
+    printf("%sNO_CAPTURE", sep);
+    sep = ", ";
+  }
+  if (d->flags & PCAP_IF_NO_INJECT) {
+    printf("%sNO_INJECT", sep);
     sep = ", ";
   }
   if (d->flags & PCAP_IF_WIRELESS) {
@@ -228,19 +273,28 @@ static int ifprint(pcap_if_t *d)
       break;
     }
   }
-  sep = ", ";
   printf("\n");
 
-  for(a=d->addresses;a;a=a->next) {
-    if (a->addr != NULL)
+  const char *unmask = getenv("UNMASK_MAC_ADDRESSES");
+  if (unmask && strcmp("yes", unmask))
+    unmask = NULL;
+
+  for (pcap_addr_t *a = d->addresses; a; a=a->next) {
+    if (a->addr == NULL) {
+      warning("a->addr is NULL, skipping this address.");
+      status = 0;
+    } else {
+#if ! defined(_WIN32) && (defined(__linux__) || defined(AF_LINK))
+      char ether_buf[] = "00:00:00:00:00:00";
+#endif // ! defined(_WIN32) && (defined(__linux__) || defined(AF_LINK))
       switch(a->addr->sa_family) {
       case AF_INET:
-        printf("\tAddress Family: AF_INET\n");
-        if (a->addr)
-          printf("\t\tAddress: %s\n",
-            inet_ntop(AF_INET,
-               &((struct sockaddr_in *)(a->addr))->sin_addr,
-               ipv4_buf, sizeof ipv4_buf));
+        printf("\tAddress Family: AF_INET (%d)\n", a->addr->sa_family);
+        char ipv4_buf[INET_ADDRSTRLEN];
+        printf("\t\tAddress: %s\n",
+          inet_ntop(AF_INET,
+             &((struct sockaddr_in *)(a->addr))->sin_addr,
+             ipv4_buf, sizeof ipv4_buf));
         if (a->netmask)
           printf("\t\tNetmask: %s\n",
             inet_ntop(AF_INET,
@@ -257,14 +311,51 @@ static int ifprint(pcap_if_t *d)
                &((struct sockaddr_in *)(a->dstaddr))->sin_addr,
                ipv4_buf, sizeof ipv4_buf));
         break;
-#ifdef INET6
-      case AF_INET6:
-        printf("\tAddress Family: AF_INET6\n");
-        if (a->addr)
+
+#if ! defined(_WIN32)
+#ifdef __linux__
+      case AF_PACKET:
+        printf("\tAddress Family: AF_PACKET (%d)\n", a->addr->sa_family);
+        struct sockaddr_ll *sll = (struct sockaddr_ll *)a->addr;
+        printf("\t\tInterface Index: %u\n", sll->sll_ifindex);
+        printf("\t\tType: %d%s\n", sll->sll_hatype,
+               sll->sll_hatype == ARPHRD_ETHER ? " (ARPHRD_ETHER)" : "");
+        printf("\t\tLength: %u\n", sll->sll_halen);
+        if (sll->sll_hatype == ARPHRD_ETHER && sll->sll_halen == ETHER_ADDR_LEN)
           printf("\t\tAddress: %s\n",
-            inet_ntop(AF_INET6,
-               ((struct sockaddr_in6 *)(a->addr))->sin6_addr.s6_addr,
-               ipv6_buf, sizeof ipv6_buf));
+                 ether_ntop((const u_char *)sll->sll_addr,
+                            ether_buf, sizeof(ether_buf), ! unmask));
+      break;
+#endif // __linux__
+
+#ifdef AF_LINK
+      case AF_LINK:
+        printf("\tAddress Family: AF_LINK (%d)\n", a->addr->sa_family);
+        struct sockaddr_dl *sdl = (struct sockaddr_dl *)a->addr;
+        printf("\t\tInterface Index: %u\n", sdl->sdl_index);
+        printf("\t\tType: %u%s\n", sdl->sdl_type,
+               sdl->sdl_type == IFT_ETHER ? " (IFT_ETHER)" : "");
+        printf("\t\tLength: %u\n", sdl->sdl_alen);
+        // On illumos sdl_type can be 0, see https://www.illumos.org/issues/16383
+        if ((sdl->sdl_type == IFT_ETHER
+#ifdef __illumos__
+             || sdl->sdl_type == 0
+#endif // __illumos__
+            ) && sdl->sdl_alen == ETHER_ADDR_LEN)
+          printf("\t\tAddress: %s\n",
+                 ether_ntop((const u_char *)LLADDR(sdl),
+                            ether_buf, sizeof(ether_buf), ! unmask));
+      break;
+#endif // AF_LINK
+#endif // ! defined(_WIN32)
+
+      case AF_INET6:
+        printf("\tAddress Family: AF_INET6 (%d)\n", a->addr->sa_family);
+        char ipv6_buf[INET6_ADDRSTRLEN];
+        printf("\t\tAddress: %s\n",
+          inet_ntop(AF_INET6,
+             ((struct sockaddr_in6 *)(a->addr))->sin6_addr.s6_addr,
+             ipv6_buf, sizeof ipv6_buf));
         if (a->netmask)
           printf("\t\tNetmask: %s\n",
             inet_ntop(AF_INET6,
@@ -281,31 +372,13 @@ static int ifprint(pcap_if_t *d)
               ((struct sockaddr_in6 *)(a->dstaddr))->sin6_addr.s6_addr,
                ipv6_buf, sizeof ipv6_buf));
         break;
-#endif
+
       default:
         printf("\tAddress Family: Unknown (%d)\n", a->addr->sa_family);
         break;
-      }
-    else
-    {
-      fprintf(stderr, "\tWarning: a->addr is NULL, skipping this address.\n");
-      status = 0;
-    }
-  }
+      } // switch
+    } // if
+  } // for
   printf("\n");
   return status;
-}
-
-/* From tcptraceroute */
-#define IPTOSBUFFERS	12
-static char *iptos(bpf_u_int32 in)
-{
-	static char output[IPTOSBUFFERS][3*4+3+1];
-	static short which;
-	u_char *p;
-
-	p = (u_char *)&in;
-	which = (which + 1 == IPTOSBUFFERS ? 0 : which + 1);
-	sprintf(output[which], "%d.%d.%d.%d", p[0], p[1], p[2], p[3]);
-	return output[which];
 }

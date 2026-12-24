@@ -1,6 +1,4 @@
-#ifdef HAVE_CONFIG_H
 #include <config.h>
-#endif
 
 #ifndef _WIN32
 #include <sys/param.h>
@@ -9,8 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h> /* for INT_MAX */
 
-#include <ctype.h>
 #ifndef _WIN32
 #include <netinet/in.h>
 #include <sys/mman.h>
@@ -20,9 +18,6 @@
 #endif /* !_WIN32 */
 
 #include <snf.h>
-#if SNF_VERSION_API >= 0x0003
-#define SNF_HAVE_INJECT_API
-#endif
 
 #include "pcap-int.h"
 #include "pcap-snf.h"
@@ -33,9 +28,7 @@
 struct pcap_snf {
 	snf_handle_t snf_handle; /* opaque device handle */
 	snf_ring_t   snf_ring;   /* opaque device ring handle */
-#ifdef SNF_HAVE_INJECT_API
 	snf_inject_t snf_inj;    /* inject handle, if inject is used */
-#endif
 	int          snf_timeout;
 	int          snf_boardnum;
 };
@@ -55,9 +48,9 @@ snf_pcap_stats(pcap_t *p, struct pcap_stat *ps)
 	int rc;
 
 	if ((rc = snf_ring_getstats(snfps->snf_ring, &stats))) {
-		pcap_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
+		pcapint_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
 		    rc, "snf_get_stats");
-		return -1;
+		return PCAP_ERROR;
 	}
 	ps->ps_recv = stats.ring_pkt_recv + stats.ring_pkt_overflow;
 	ps->ps_drop = stats.ring_pkt_overflow;
@@ -70,13 +63,11 @@ snf_platform_cleanup(pcap_t *p)
 {
 	struct pcap_snf *ps = p->priv;
 
-#ifdef SNF_HAVE_INJECT_API
 	if (ps->snf_inj)
 		snf_inject_close(ps->snf_inj);
-#endif
 	snf_ring_close(ps->snf_ring);
 	snf_close(ps->snf_handle);
-	pcap_cleanup_live_common(p);
+	pcapint_cleanup_live_common(p);
 }
 
 static int
@@ -111,7 +102,7 @@ snf_timestamp_to_timeval(const int64_t ts_nanosec, const int tstamp_precision)
 {
 	struct timeval tv;
 	long tv_nsec;
-        const static struct timeval zero_timeval;
+	static const struct timeval zero_timeval;
 
         if (ts_nanosec == 0)
                 return zero_timeval;
@@ -133,23 +124,35 @@ snf_read(pcap_t *p, int cnt, pcap_handler callback, u_char *user)
 {
 	struct pcap_snf *ps = p->priv;
 	struct pcap_pkthdr hdr;
-	int i, flags, err, caplen, n;
+	int err, caplen, n;
 	struct snf_recv_req req;
-	int nonblock, timeout;
+	int timeout;
 
-	if (!p)
-		return -1;
+	/*
+	 * This can conceivably process more than INT_MAX packets,
+	 * which would overflow the packet count, causing it either
+	 * to look like a negative number, and thus cause us to
+	 * return a value that looks like an error, or overflow
+	 * back into positive territory, and thus cause us to
+	 * return a too-low count.
+	 *
+	 * Therefore, if the packet count is unlimited, we clip
+	 * it at INT_MAX; this routine is not expected to
+	 * process packets indefinitely, so that's not an issue.
+	 */
+	if (PACKET_COUNT_IS_UNLIMITED(cnt))
+		cnt = INT_MAX;
 
 	n = 0;
 	timeout = ps->snf_timeout;
-	while (n < cnt || PACKET_COUNT_IS_UNLIMITED(cnt)) {
+	while (n < cnt) {
 		/*
 		 * Has "pcap_breakloop()" been called?
 		 */
 		if (p->break_loop) {
 			if (n == 0) {
 				p->break_loop = 0;
-				return (-2);
+				return PCAP_ERROR_BREAK;
 			} else {
 				return (n);
 			}
@@ -166,24 +169,34 @@ snf_read(pcap_t *p, int cnt, pcap_handler callback, u_char *user)
 				continue;
 			}
 			else {
-				pcap_fmt_errmsg_for_errno(p->errbuf,
-				    PCAP_ERRBUF_SIZE, err, "snf_read");
-				return -1;
+				pcapint_fmt_errmsg_for_errno(p->errbuf,
+				    PCAP_ERRBUF_SIZE, err, "%s", __func__);
+				return PCAP_ERROR;
 			}
 		}
 
+		/*
+		 * In this libpcap module the two length arguments of
+		 * pcapint_filter() (the wire length and the captured length)
+		 * are always equal because SNF captures full packets.
+		 *
+		 * The wire and the capture length of this packet is
+		 * req.length, the snapshot length configured for this pcap
+		 * handle is p->snapshot.
+		 */
 		caplen = req.length;
 		if (caplen > p->snapshot)
 			caplen = p->snapshot;
 
 		if ((p->fcode.bf_insns == NULL) ||
-		     bpf_filter(p->fcode.bf_insns, req.pkt_addr, req.length, caplen)) {
+		     pcapint_filter(p->fcode.bf_insns, p->fcode.bf_len,
+		                    req.pkt_addr, req.length, req.length)) {
 			hdr.ts = snf_timestamp_to_timeval(req.timestamp, p->opt.tstamp_precision);
 			hdr.caplen = caplen;
 			hdr.len = req.length;
 			callback(user, &hdr, req.pkt_addr);
+			n++;
 		}
-		n++;
 
 		/* After one successful packet is received, we won't block
 		* again for that timeout. */
@@ -194,36 +207,16 @@ snf_read(pcap_t *p, int cnt, pcap_handler callback, u_char *user)
 }
 
 static int
-snf_setfilter(pcap_t *p, struct bpf_program *fp)
+snf_inject(pcap_t *p, const void *buf, int size)
 {
-	if (!p)
-		return -1;
-	if (!fp) {
-		strncpy(p->errbuf, "setfilter: No filter specified",
-			sizeof(p->errbuf));
-		return -1;
-	}
-
-	/* Make our private copy of the filter */
-
-	if (install_bpf_program(p, fp) < 0)
-		return -1;
-
-	return (0);
-}
-
-static int
-snf_inject(pcap_t *p, const void *buf _U_, size_t size _U_)
-{
-#ifdef SNF_HAVE_INJECT_API
 	struct pcap_snf *ps = p->priv;
 	int rc;
 	if (ps->snf_inj == NULL) {
 		rc = snf_inject_open(ps->snf_boardnum, 0, &ps->snf_inj);
 		if (rc) {
-			pcap_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
+			pcapint_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
 			    rc, "snf_inject_open");
-			return (-1);
+			return PCAP_ERROR;
 		}
 	}
 
@@ -232,30 +225,19 @@ snf_inject(pcap_t *p, const void *buf _U_, size_t size _U_)
 		return (size);
 	}
 	else {
-		pcap_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
+		pcapint_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
 		    rc, "snf_inject_send");
-		return (-1);
+		return PCAP_ERROR;
 	}
-#else
-	strlcpy(p->errbuf, "Sending packets isn't supported with this snf version",
-	    PCAP_ERRBUF_SIZE);
-	return (-1);
-#endif
 }
 
 static int
 snf_activate(pcap_t* p)
 {
 	struct pcap_snf *ps = p->priv;
-	char *device = p->opt.device;
 	const char *nr = NULL;
 	int err;
 	int flags = -1, ring_id = -1;
-
-	if (device == NULL) {
-		pcap_snprintf(p->errbuf, PCAP_ERRBUF_SIZE, "device is NULL");
-		return -1;
-	}
 
 	/* In Libpcap, we set pshared by default if NUM_RINGS is set to > 1.
 	 * Since libpcap isn't thread-safe */
@@ -280,9 +262,9 @@ snf_activate(pcap_t* p)
 			flags, /* may want pshared */
 			&ps->snf_handle);
 	if (err != 0) {
-		pcap_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
+		pcapint_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
 		    err, "snf_open failed");
-		return -1;
+		return PCAP_ERROR;
 	}
 
 	if ((nr = getenv("SNF_PCAP_RING_ID")) && *nr) {
@@ -290,9 +272,9 @@ snf_activate(pcap_t* p)
 	}
 	err = snf_ring_open_id(ps->snf_handle, ring_id, &ps->snf_ring);
 	if (err != 0) {
-		pcap_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
+		pcapint_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
 		    err, "snf_ring_open_id(ring=%d) failed", ring_id);
-		return -1;
+		return PCAP_ERROR;
 	}
 
 	/*
@@ -313,9 +295,9 @@ snf_activate(pcap_t* p)
 
 	err = snf_start(ps->snf_handle);
 	if (err != 0) {
-		pcap_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
+		pcapint_fmt_errmsg_for_errno(p->errbuf, PCAP_ERRBUF_SIZE,
 		    err, "snf_start failed");
-		return -1;
+		return PCAP_ERROR;
 	}
 
 	/*
@@ -327,16 +309,14 @@ snf_activate(pcap_t* p)
 	p->linktype = DLT_EN10MB;
 	p->read_op = snf_read;
 	p->inject_op = snf_inject;
-	p->setfilter_op = snf_setfilter;
+	p->setfilter_op = pcapint_install_bpf_program;
 	p->setdirection_op = NULL; /* Not implemented.*/
 	p->set_datalink_op = snf_set_datalink;
 	p->getnonblock_op = snf_getnonblock;
 	p->setnonblock_op = snf_setnonblock;
 	p->stats_op = snf_pcap_stats;
 	p->cleanup_op = snf_platform_cleanup;
-#ifdef SNF_HAVE_INJECT_API
 	ps->snf_inj = NULL;
-#endif
 	return 0;
 }
 
@@ -351,28 +331,28 @@ snf_findalldevs(pcap_if_list_t *devlistp, char *errbuf)
 	struct snf_ifaddrs *ifaddrs, *ifa;
 	char name[MAX_DESC_LENGTH];
 	char desc[MAX_DESC_LENGTH];
-	int ret, allports = 0, merge = 0;
+	int allports = 0, merge = 0;
 	const char *nr = NULL;
 
 	if (snf_init(SNF_VERSION_API)) {
-		(void)pcap_snprintf(errbuf, PCAP_ERRBUF_SIZE,
-		    "snf_getifaddrs: snf_init failed");
-		return (-1);
+		pcapint_fmt_errmsg_for_errno(errbuf, PCAP_ERRBUF_SIZE,
+		    errno, "snf_init");
+		return PCAP_ERROR;
 	}
 
 	if (snf_getifaddrs(&ifaddrs) || ifaddrs == NULL)
 	{
-		pcap_fmt_errmsg_for_errno(errbuf, PCAP_ERRBUF_SIZE,
+		pcapint_fmt_errmsg_for_errno(errbuf, PCAP_ERRBUF_SIZE,
 		    errno, "snf_getifaddrs");
-		return (-1);
+		return PCAP_ERROR;
 	}
 	if ((nr = getenv("SNF_FLAGS")) && *nr) {
 		errno = 0;
 		merge = strtol(nr, NULL, 0);
 		if (errno) {
-			(void)pcap_snprintf(errbuf, PCAP_ERRBUF_SIZE,
-				"snf_getifaddrs: SNF_FLAGS is not a valid number");
-			return (-1);
+			(void)snprintf(errbuf, PCAP_ERRBUF_SIZE,
+				"%s: SNF_FLAGS is not a valid number", __func__);
+			return PCAP_ERROR;
 		}
 		merge = merge & SNF_F_AGGREGATE_PORTMASK;
 	}
@@ -381,8 +361,8 @@ snf_findalldevs(pcap_if_list_t *devlistp, char *errbuf)
 		/*
 		 * Myricom SNF adapter ports may appear as regular
 		 * network interfaces, which would already have been
-		 * added to the list of adapters by pcap_platform_finddevs()
-		 * if this isn't an SNF-only version of libpcap.
+		 * added to the list of adapters by pcapint_platform_finddevs()
+		 * regardless of whether this build is SNF-only or not.
 		 *
 		 * Our create routine intercepts pcap_create() calls for
 		 * those interfaces and arranges that they will be
@@ -402,15 +382,13 @@ snf_findalldevs(pcap_if_list_t *devlistp, char *errbuf)
 		 * Generate the description string.  If port aggregation
 		 * is set, use 2^{port number} as the unit number,
 		 * rather than {port number}.
-		 *
-		 * XXX - do entries in this list have IP addresses for
-		 * the port?  If so, should we add them to the
-		 * entry for the device, if they're not already in the
-		 * list of IP addresses for the device?
- 		 */
-		(void)pcap_snprintf(desc,MAX_DESC_LENGTH,"Myricom %ssnf%d",
-			merge ? "Merge Bitmask Port " : "",
-			merge ? 1 << ifa->snf_ifa_portnum : ifa->snf_ifa_portnum);
+		 */
+		(void)snprintf(desc, MAX_DESC_LENGTH,
+		    "Myricom %ssnf%u, Rx rings: %u, Tx handles: %u",
+		    merge ? "Merge Bitmask Port " : "",
+		    merge ? 1U << ifa->snf_ifa_portnum : ifa->snf_ifa_portnum,
+		    ifa->snf_ifa_maxrings,
+		    ifa->snf_ifa_maxinject);
 		/*
 		 * Add the port to the bitmask.
 		 */
@@ -420,19 +398,27 @@ snf_findalldevs(pcap_if_list_t *devlistp, char *errbuf)
 		 * See if there's already an entry for the device
 		 * with the name ifa->snf_ifa_name.
 		 */
-		dev = find_dev(devlistp, ifa->snf_ifa_name);
+		dev = pcapint_find_dev(devlistp, ifa->snf_ifa_name);
 		if (dev != NULL) {
 			/*
 			 * Yes.  Update its description.
+			 *
+			 * This is the expected and the most likely result.
+			 * In this case the device's .flags already has the
+			 * PCAP_IF_UP and PCAP_IF_RUNNING bits mapped from the
+			 * regular network interface flags, as well as the
+			 * PCAP_IF_CONNECTION_STATUS bits mapped from the
+			 * current struct snf_ifaddrs; .addresses has already
+			 * been populated.
 			 */
 			char *desc_str;
 
 			desc_str = strdup(desc);
 			if (desc_str == NULL) {
-				pcap_fmt_errmsg_for_errno(errbuf,
+				pcapint_fmt_errmsg_for_errno(errbuf,
 				    PCAP_ERRBUF_SIZE, errno,
-				    "snf_findalldevs strdup");
-				return -1;
+				    "%s strdup", __func__);
+				return PCAP_ERROR;
 			}
 			free(dev->description);
 			dev->description = desc_str;
@@ -440,52 +426,56 @@ snf_findalldevs(pcap_if_list_t *devlistp, char *errbuf)
 			/*
 			 * No.  Add an entry for it.
 			 *
-			 * XXX - is there a notion of "up" or "running",
-			 * and can we determine whether something's
-			 * plugged into the adapter and set
-			 * PCAP_IF_CONNECTION_STATUS_CONNECTED or
-			 * PCAP_IF_CONNECTION_STATUS_DISCONNECTED?
+			 * Possibly a race condition.  In this case the device
+			 * will still work, but will not have addresses, also
+			 * snf_ifaddrs includes the operational (i.e. link
+			 * detect), but not the administrative state of the
+			 * port.
 			 */
-			dev = add_dev(devlistp, ifa->snf_ifa_name, 0, desc,
+			const bpf_u_int32 flags =
+			    ifa->snf_ifa_link_state == SNF_LINK_UP ?
+			    PCAP_IF_CONNECTION_STATUS_CONNECTED :
+			    PCAP_IF_CONNECTION_STATUS_DISCONNECTED;
+			dev = pcapint_add_dev(devlistp, ifa->snf_ifa_name, flags, desc,
 			    errbuf);
 			if (dev == NULL)
-				return -1;
+				return PCAP_ERROR;
 #ifdef _WIN32
 			/*
 			 * On Windows, fill in IP# from device name
 			 */
-                        ret = inet_pton(AF_INET, dev->name, &addr.sin_addr);
+			int ret = inet_pton(AF_INET, dev->name, &addr.sin_addr);
                         if (ret == 1) {
-                        	/*
-                        	 * Successful conversion of device name
-                        	 * to IPv4 address.
-                        	 */
-	                        addr.sin_family = AF_INET;
-        	                if (add_addr_to_dev(dev, &addr, sizeof(addr),
-                	            NULL, 0, NULL, 0, NULL, 0, errbuf) == -1)
-                        		return -1;
+				/*
+				 * Successful conversion of device name
+				 * to IPv4 address.
+				 */
+				addr.sin_family = AF_INET;
+				if (pcapint_add_addr_to_dev(dev, &addr, sizeof(addr),
+				    NULL, 0, NULL, 0, NULL, 0, errbuf) == -1)
+					return PCAP_ERROR;
                         } else if (ret == -1) {
 				/*
 				 * Error.
 				 */
-				pcap_fmt_errmsg_for_errno(errbuf,
+				pcapint_fmt_errmsg_for_errno(errbuf,
 				    PCAP_ERRBUF_SIZE, errno,
-				    "sinf_findalldevs inet_pton");
-                                return -1;
+				    "%s inet_pton", __func__);
+                                return PCAP_ERROR;
                         }
-#endif _WIN32
+#endif // _WIN32
 		}
 	}
 	snf_freeifaddrs(ifaddrs);
 	/*
 	 * Create a snfX entry if port aggregation is enabled
-       	 */
+	 */
 	if (merge) {
 		/*
 		 * Add a new entry with all ports bitmask
 		 */
-		(void)pcap_snprintf(name,MAX_DESC_LENGTH,"snf%d",allports);
-		(void)pcap_snprintf(desc,MAX_DESC_LENGTH,"Myricom Merge Bitmask All Ports snf%d",
+		(void)snprintf(name,MAX_DESC_LENGTH,"snf%d",allports);
+		(void)snprintf(desc,MAX_DESC_LENGTH,"Myricom Merge Bitmask All Ports snf%d",
 			allports);
 		/*
 		 * XXX - is there any notion of "up" and "running" that
@@ -496,10 +486,10 @@ snf_findalldevs(pcap_if_list_t *devlistp, char *errbuf)
 		 * "disconnected", as "is this plugged into a network?"
 		 * would be a per-port property.
 		 */
-		if (add_dev(devlistp, name,
+		if (pcapint_add_dev(devlistp, name,
 		    PCAP_IF_CONNECTION_STATUS_NOT_APPLICABLE, desc,
 		    errbuf) == NULL)
-			return (-1);
+			return PCAP_ERROR;
 		/*
 		 * XXX - should we give it a list of addresses with all
 		 * the addresses for all the ports?
@@ -509,42 +499,103 @@ snf_findalldevs(pcap_if_list_t *devlistp, char *errbuf)
 	return 0;
 }
 
+/*
+ * If an SNF device exists for the given regular network interface name, copy
+ * its struct snf_ifaddrs to the provided pointer if the pointer is not NULL.
+ *
+ * Return:
+ * 0 if such SNF device does not exist
+ * 1 if such SNF device exists
+ * PCAP_ERROR on an SNF API error
+ */
+static int
+snf_device_exists(const char *device, struct snf_ifaddrs *out, char *errbuf)
+{
+	if (snf_init(SNF_VERSION_API)) {
+		pcapint_fmt_errmsg_for_errno(errbuf, PCAP_ERRBUF_SIZE,
+		    errno, "snf_init");
+		return PCAP_ERROR;
+	}
+	struct snf_ifaddrs *ifaddrs;
+	if (snf_getifaddrs(&ifaddrs) || ifaddrs == NULL) {
+		pcapint_fmt_errmsg_for_errno(errbuf, PCAP_ERRBUF_SIZE,
+		    errno, "snf_getifaddrs");
+		return PCAP_ERROR;
+	}
+	int ret = 0;
+	for (struct snf_ifaddrs *ifa = ifaddrs; ifa; ifa = ifa->snf_ifa_next)
+		if (! strcmp(device, ifa->snf_ifa_name)) {
+			ret = 1;
+			if (out)
+				*out = *ifa;
+			break;
+		}
+	snf_freeifaddrs(ifaddrs);
+	return ret;
+}
+
+/*
+ * If an SNF device exists for the given regular network interface name,
+ * replace the PCAP_IF_CONNECTION_STATUS part of the provided flags with the
+ * link state from the SNF API.
+ *
+ * The matter is, for a regular network interface that is administratively
+ * down the operational (link) state appears -- at least on Linux -- down and
+ * an attempt to capture on the interface would fail with ENETDOWN.  The SNF
+ * API works differently: regardless of the administrative state it allows to
+ * use an SNF device and reports the same link state as the device's "link up"
+ * LED.
+ *
+ * Return:
+ * 0 if such SNF device does not exist
+ * 1 if such SNF device exists
+ * PCAP_ERROR on an SNF API error
+ */
+int
+snf_get_if_flags(const char *device, bpf_u_int32 *flags, char *errbuf)
+{
+	struct snf_ifaddrs ifa;
+	int exists = snf_device_exists(device, &ifa, errbuf);
+	if (exists <= 0)
+		return exists;
+
+	*flags &= ~PCAP_IF_CONNECTION_STATUS;
+	switch (ifa.snf_ifa_link_state) {
+	case SNF_LINK_UP:
+		*flags |= PCAP_IF_CONNECTION_STATUS_CONNECTED;
+		break;
+	case SNF_LINK_DOWN:
+		*flags |= PCAP_IF_CONNECTION_STATUS_DISCONNECTED;
+		break;
+	default:
+		snprintf(errbuf, PCAP_ERRBUF_SIZE,
+		    "invalid snf_ifa_link_state value %u",
+		    ifa.snf_ifa_link_state);
+		return PCAP_ERROR;
+	}
+	return 1;
+}
+
 pcap_t *
 snf_create(const char *device, char *ebuf, int *is_ours)
 {
 	pcap_t *p;
 	int boardnum = -1;
-	struct snf_ifaddrs *ifaddrs, *ifa;
-	size_t devlen;
+	struct snf_ifaddrs ifa;
 	struct pcap_snf *ps;
-
-	if (snf_init(SNF_VERSION_API)) {
-		/* Can't initialize the API, so no SNF devices */
-		*is_ours = 0;
-		return NULL;
-	}
 
 	/*
 	 * Match a given interface name to our list of interface names, from
 	 * which we can obtain the intended board number
 	 */
-	if (snf_getifaddrs(&ifaddrs) || ifaddrs == NULL) {
-		/* Can't get SNF addresses */
+	int exists = snf_device_exists(device, &ifa, ebuf);
+	if (exists < 0) {
+		/* Can't use the API, so no SNF devices */
 		*is_ours = 0;
 		return NULL;
 	}
-	devlen = strlen(device) + 1;
-	ifa = ifaddrs;
-	while (ifa) {
-		if (strncmp(device, ifa->snf_ifa_name, devlen) == 0) {
-			boardnum = ifa->snf_ifa_boardnum;
-			break;
-		}
-		ifa = ifa->snf_ifa_next;
-	}
-	snf_freeifaddrs(ifaddrs);
 
-	if (ifa == NULL) {
+	if (! exists) {
 		/*
 		 * If we can't find the device by name, support the name "snfX"
 		 * and "snf10gX" where X is the board number.
@@ -560,7 +611,7 @@ snf_create(const char *device, char *ebuf, int *is_ours)
 	/* OK, it's probably ours. */
 	*is_ours = 1;
 
-	p = pcap_create_common(ebuf, sizeof (struct pcap_snf));
+	p = PCAP_CREATE_COMMON(ebuf, struct pcap_snf);
 	if (p == NULL)
 		return NULL;
 	ps = p->priv;
@@ -568,16 +619,16 @@ snf_create(const char *device, char *ebuf, int *is_ours)
 	/*
 	 * We support microsecond and nanosecond time stamps.
 	 */
-	p->tstamp_precision_count = 2;
 	p->tstamp_precision_list = malloc(2 * sizeof(u_int));
 	if (p->tstamp_precision_list == NULL) {
-		pcap_fmt_errmsg_for_errno(ebuf, PCAP_ERRBUF_SIZE, errno,
+		pcapint_fmt_errmsg_for_errno(ebuf, PCAP_ERRBUF_SIZE, errno,
 		    "malloc");
 		pcap_close(p);
 		return NULL;
 	}
 	p->tstamp_precision_list[0] = PCAP_TSTAMP_PRECISION_MICRO;
 	p->tstamp_precision_list[1] = PCAP_TSTAMP_PRECISION_NANO;
+	p->tstamp_precision_count = 2;
 
 	p->activate_op = snf_activate;
 	ps->snf_boardnum = boardnum;
@@ -593,20 +644,32 @@ snf_create(const char *device, char *ebuf, int *is_ours)
 /*
  * There are no regular interfaces, just SNF interfaces.
  */
-int
-pcap_platform_finddevs(pcap_if_list_t *devlistp, char *errbuf)
+static int
+can_be_bound(const char *name)
 {
-	return (0);
+	char dummy[PCAP_ERRBUF_SIZE];
+	return snf_device_exists(name, NULL, dummy) == 1;
+}
+
+/*
+ * Even though this is an SNF-only build, use the regular "findalldevs" code
+ * for device enumeration, but pick only network interfaces that correspond to
+ * SNF devices.  Use SNF-specific interpretation of device flags.
+ */
+int
+pcapint_platform_finddevs(pcap_if_list_t *devlistp, char *errbuf)
+{
+	return pcapint_findalldevs_interfaces(devlistp, errbuf, can_be_bound,
+	    snf_get_if_flags);
 }
 
 /*
  * Attempts to open a regular interface fail.
  */
 pcap_t *
-pcap_create_interface(const char *device, char *errbuf)
+pcapint_create_interface(const char *device _U_, char *errbuf)
 {
-	pcap_snprintf(errbuf, PCAP_ERRBUF_SIZE,
-	    "This version of libpcap only supports SNF cards");
+	snprintf(errbuf, PCAP_ERRBUF_SIZE, PCAP_ENODEV_MESSAGE, "SNF");
 	return NULL;
 }
 
@@ -616,6 +679,6 @@ pcap_create_interface(const char *device, char *errbuf)
 const char *
 pcap_lib_version(void)
 {
-	return (PCAP_VERSION_STRING " (SNF-only)");
+	return (PCAP_VERSION_STRING_WITH_ADDITIONAL_INFO("SNF-only"));
 }
 #endif
